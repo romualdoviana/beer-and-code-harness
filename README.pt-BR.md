@@ -208,6 +208,10 @@ Primeira regra que resolver: `--test-cmd` → `RALPH_TEST_CMD` → detecção po
 
 Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail test`); containers parados abortam no preflight — todo gate 2 falharia e queimaria ciclos à toa.
 
+### Escopo dos testes (gate 2 por fase + gate final)
+
+Default `RALPH_TEST_SCOPE=changed`: cada fase roda só os testes ligados ao que ela mudou, e a **suíte inteira roda uma vez, no fim do run**, depois da última fase verde (gate final; vermelho → exit 1, log em `.phases/logs/final-suite.log`). Comando escopado, primeira regra que resolver: `--phase-test-cmd` → `RALPH_PHASE_TEST_CMD` → Laravel Sail: `scripts/ralph-scoped-tests.sh` (testes alterados desde HEAD + testes que citam classe ou fixture alterada; `--dry-run` lista) → nada resolvido = suíte inteira em toda fase, sem gate final. `--test-scope full` volta à suíte inteira por fase.
+
 ### Opções e variáveis
 
 | Opção | Efeito |
@@ -216,13 +220,17 @@ Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail tes
 | `--from N` | Começa na fase N (limpa o progresso das fases ≥ N) |
 | `--keep-going` | Continua após fase falhar (cria commit `wip(phase-N)`; default: para) |
 | `--max-cycles N` | Ciclos de correção por fase (default: 3) |
-| `--test-cmd "<cmd>"` | Comando de teste do projeto (gate 2) |
+| `--test-cmd "<cmd>"` | Comando de teste do projeto (suíte inteira) |
+| `--test-scope changed\|full` | Gate 2 por fase: testes ligados à fase (default) ou suíte inteira |
+| `--phase-test-cmd "<cmd>"` | Comando escopado por fase (escopo `changed`) |
 | `--no-verify` | Desliga o gate 3 |
 | `--dashboard` | Painel ao vivo no terminal (ver abaixo) |
 
 | Variável | Efeito |
 |---|---|
-| `RALPH_TEST_CMD` | Comando de teste (gate 2) |
+| `RALPH_TEST_CMD` | Comando de teste (suíte inteira) |
+| `RALPH_TEST_SCOPE` | `changed` (default) \| `full` |
+| `RALPH_PHASE_TEST_CMD` | Comando escopado por fase |
 | `RALPH_VERIFY` | Gate 3: `always` (default) \| `auto` (economiza: só quando o gate 2 não basta) \| `off` |
 | `RALPH_VERIFY_MODEL` | Modelo do verificador (default no claude: `sonnet`) |
 | `RALPH_MAX_CYCLES` | Ciclos de correção por fase (default: 3) |
