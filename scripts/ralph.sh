@@ -27,7 +27,10 @@
 #   --keep-going             continua apos uma fase falhar (default: para)
 #   --max-cycles N           ciclos de correcao por fase (default: 3)
 #   --no-verify              desliga o gate 3 (equivale a RALPH_VERIFY=off)
-#   --test-cmd "<cmd>"       comando de teste do projeto (gate 2)
+#   --test-cmd "<cmd>"       comando de teste do projeto (suite inteira)
+#   --test-scope changed|full  gate 2 por fase: so os testes ligados ao que a
+#                            fase mudou (default) ou a suite inteira
+#   --phase-test-cmd "<cmd>" comando escopado do gate 2 por fase (scope changed)
 #   --ui-shot-cmd "<cmd>"    comando de captura da evidencia visual (gate 3)
 #   --no-ui-verify           desliga a evidencia visual (RALPH_UI_VERIFY=off)
 #   --dashboard             painel ao vivo no terminal (requer ralph-watch.sh
@@ -97,12 +100,25 @@
 #        Cargo.toml                                -> cargo test
 #   4. nada resolvido -> aviso alto + gate 2 pulado (o gate 3 segura sozinho)
 #
+# Escopo do gate 2 (RALPH_TEST_SCOPE, default changed): cada fase roda so os
+# testes ligados ao que ela mudou, e a suite inteira roda UMA vez, no fim do
+# run, depois da ultima fase verde (gate final; vermelho => exit 1). Comando
+# escopado, primeira regra que resolver:
+#   1. --phase-test-cmd "<cmd>"
+#   2. RALPH_PHASE_TEST_CMD
+#   3. Laravel Sail -> bash <dir do ralph>/ralph-scoped-tests.sh (testes que
+#      citam as classes/fixtures alteradas desde HEAD)
+#   4. nada resolvido -> suite inteira em toda fase, sem gate final
+# --test-scope full volta ao comportamento antigo (suite inteira por fase).
+#
 # Laravel Sail: a suite roda dentro do container, entao Sail tem precedencia
 # sobre `composer test`. Containers parados -> abort no preflight (todo gate 2
 # falharia, queimando ciclos de correcao).
 #
 # Variaveis de ambiente:
 #   RALPH_TEST_CMD           comando de teste (gate 2); --test-cmd tem prioridade
+#   RALPH_TEST_SCOPE         gate 2 por fase: changed (default) | full
+#   RALPH_PHASE_TEST_CMD     comando escopado por fase; --phase-test-cmd tem prioridade
 #   RALPH_VERIFY             gate 3: always (default) | auto | off
 #   RALPH_VERIFY_MODEL       modelo do verificador (default: sonnet no claude)
 #   RALPH_UI_VERIFY          evidencia visual: on (default) | off
@@ -162,6 +178,8 @@ INPUT_FILE=""
 FROM_PHASE=0
 KEEP_GOING=false
 TEST_CMD_FLAG=""
+TEST_SCOPE="${RALPH_TEST_SCOPE:-changed}"
+PHASE_TEST_CMD_FLAG=""
 MAX_CYCLES="${RALPH_MAX_CYCLES:-3}"
 VERIFY_MODE="${RALPH_VERIFY:-always}"
 VERIFY_MODEL=""
@@ -179,13 +197,17 @@ while [[ $# -gt 0 ]]; do
     --max-cycles=*) MAX_CYCLES="${1#*=}"; shift ;;
     --test-cmd)    TEST_CMD_FLAG="$2"; shift 2 ;;
     --test-cmd=*)  TEST_CMD_FLAG="${1#*=}"; shift ;;
+    --test-scope)  TEST_SCOPE="$2"; shift 2 ;;
+    --test-scope=*) TEST_SCOPE="${1#*=}"; shift ;;
+    --phase-test-cmd) PHASE_TEST_CMD_FLAG="$2"; shift 2 ;;
+    --phase-test-cmd=*) PHASE_TEST_CMD_FLAG="${1#*=}"; shift ;;
     --keep-going)  KEEP_GOING=true; shift ;;
     --no-verify)   VERIFY_MODE="off"; shift ;;
     --no-ui-verify) UI_VERIFY_MODE="off"; shift ;;
     --ui-shot-cmd) UI_SHOT_CMD="$2"; shift 2 ;;
     --ui-shot-cmd=*) UI_SHOT_CMD="${1#*=}"; shift ;;
     --dashboard)   DASHBOARD=true; shift ;;
-    -h|--help)     sed -n '2,95p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '2,98p' "$0"; exit 0 ;;
     *)             INPUT_FILE="$1"; shift ;;
   esac
 done
@@ -218,6 +240,8 @@ NOTIFY_CMD="${RALPH_NOTIFY_CMD:-}"
 NOTIFY_TIMEOUT="${RALPH_NOTIFY_TIMEOUT:-20}"
 
 TEST_CMD=""
+# Gate 2 por fase quando o escopo e `changed`; vazio => a fase roda TEST_CMD.
+PHASE_TEST_CMD=""
 SAIL_BIN=""
 LIMIT_WAITS=0
 # Log do gate que reprovou o ciclo corrente (contexto do phase_failed).
@@ -500,6 +524,43 @@ resolve_test_cmd() {
   fi
 }
 
+# Escopo do gate 2 por fase. So escopa quando ha suite inteira para o gate final
+# (sem TEST_CMD nao ha gate 2 nenhum) e um comando escopado resolvido.
+resolve_phase_test_cmd() {
+  case "$TEST_SCOPE" in
+    changed|full) ;;
+    *)
+      fail "--test-scope / RALPH_TEST_SCOPE invalido: '$TEST_SCOPE' (use changed ou full)"
+      exit 1
+      ;;
+  esac
+
+  [ -n "$TEST_CMD" ] || return 0
+
+  if [ "$TEST_SCOPE" = "full" ]; then
+    log "Gate 2 — escopo full: suite inteira em toda fase"
+    return 0
+  fi
+
+  local scoped_script
+  scoped_script="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/ralph-scoped-tests.sh"
+
+  if [ -n "$PHASE_TEST_CMD_FLAG" ]; then
+    PHASE_TEST_CMD="$PHASE_TEST_CMD_FLAG"
+  elif [ -n "${RALPH_PHASE_TEST_CMD:-}" ]; then
+    PHASE_TEST_CMD="$RALPH_PHASE_TEST_CMD"
+  elif [ -n "$SAIL_BIN" ] && [ -f "$scoped_script" ]; then
+    PHASE_TEST_CMD="bash $scoped_script"
+  fi
+
+  if [ -n "$PHASE_TEST_CMD" ]; then
+    log "Gate 2 — por fase, so os testes ligados a ela: $PHASE_TEST_CMD"
+    log "Gate final — suite inteira uma vez, no fim do run: $TEST_CMD"
+  else
+    log "Gate 2 — sem comando escopado para esta stack: suite inteira em toda fase"
+  fi
+}
+
 preflight_checks() {
   if [[ "$ENGINE" != "codex" && "$ENGINE" != "claude" ]]; then
     fail "Engine invalida: $ENGINE. Use 'codex' ou 'claude'."
@@ -573,6 +634,7 @@ preflight_checks() {
   fi
 
   resolve_test_cmd
+  resolve_phase_test_cmd
 
   success "Pre-checks OK (engine: $ENGINE, input: $INPUT_FILE)"
 }
@@ -1164,7 +1226,21 @@ PREAMBLE
 
   # O gate 2 roda ESTE comando. Se o agente rodar outro (ex: `php artisan test`
   # no host de um projeto Sail), ele ve verde e o gate ve vermelho.
-  if [ -n "$TEST_CMD" ]; then
+  if [ -n "$PHASE_TEST_CMD" ]; then
+    echo
+    echo "## Comando de teste deste projeto"
+    echo "Valide a fase SEMPRE com:"
+    echo
+    echo "    $PHASE_TEST_CMD"
+    echo
+    echo "Ele roda so os testes ligados ao que a fase mudou, e e o comando exato"
+    echo "usado para validar a fase. Nao rode a suite inteira ('$TEST_CMD'): o"
+    echo "ralph roda ela uma vez, no fim do run. Nao use outro runner."
+    if [ -n "$SAIL_BIN" ]; then
+      echo "O projeto usa Laravel Sail: artisan, composer, php e testes rodam DENTRO"
+      echo "do container, via '$SAIL_BIN <cmd>'. Nunca rode essas ferramentas no host."
+    fi
+  elif [ -n "$TEST_CMD" ]; then
     echo
     echo "## Comando de teste deste projeto"
     echo "Rode a suite SEMPRE com:"
@@ -1601,6 +1677,7 @@ gate1_session_wrote() {
 }
 
 # Gate 2 — a suite do projeto passa, rodada PELO ralph (fora da sessao do agente)?
+# Com escopo `changed`, roda so os testes ligados ao que a fase mudou.
 gate2_tests_pass() {
   local test_log="$1"
 
@@ -1608,18 +1685,41 @@ gate2_tests_pass() {
     return 0
   fi
 
-  log "Gate 2 — rodando a suite do projeto: $TEST_CMD"
+  local cmd="${PHASE_TEST_CMD:-$TEST_CMD}"
+  if [ -n "$PHASE_TEST_CMD" ]; then
+    log "Gate 2 — rodando os testes ligados a fase: $cmd"
+  else
+    log "Gate 2 — rodando a suite do projeto: $cmd"
+  fi
   local rc=0
   # < /dev/null: sail test (docker compose exec) anexa stdin e consumiria o
   # stream de quem chamou, alem de poder travar esperando input.
-  bash -c "$TEST_CMD" < /dev/null > "$test_log" 2>&1 || rc=$?
+  bash -c "$cmd" < /dev/null > "$test_log" 2>&1 || rc=$?
 
   if [ "$rc" -ne 0 ]; then
-    GATE_CAUSE="O comando de teste do projeto ('$TEST_CMD') falhou com codigo $rc. Saida:"$'\n'"$(tail -n 200 "$test_log")"
+    GATE_CAUSE="O comando de teste do projeto ('$cmd') falhou com codigo $rc. Saida:"$'\n'"$(tail -n 200 "$test_log")"
     return 1
   fi
 
-  success "Gate 2 — suite verde"
+  success "Gate 2 — testes verdes"
+  return 0
+}
+
+# Gate final (escopo `changed`): a suite inteira, uma vez, depois da ultima
+# fase verde. As fases so provaram os testes ligados a elas; este e o unico
+# ponto que pega quebra fora desse recorte (ex: teste que exercita a classe
+# por rota HTTP, sem citar o nome dela).
+final_suite_pass() {
+  local test_log="$LOG_DIR/final-suite.log"
+  log "Gate final — rodando a suite inteira: $TEST_CMD"
+  local rc=0
+  bash -c "$TEST_CMD" < /dev/null > "$test_log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fail "Gate final vermelho — a suite inteira falhou (codigo $rc). Log: $test_log"
+    tail -n 20 "$test_log" | sed 's/^/    /'
+    return 1
+  fi
+  success "Gate final — suite inteira verde"
   return 0
 }
 
@@ -2150,6 +2250,14 @@ main() {
       fi
     fi
   done 3< <(manifest_entries)
+
+  # Gate final: so quando as fases rodaram escopadas, todas passaram e alguma
+  # mudou codigo neste run (fases puladas ja passaram pelo gate final antes).
+  if [ -n "$PHASE_TEST_CMD" ] && [ ${#failed_phases[@]} -eq 0 ] && [ ${#completed_phases[@]} -gt 0 ]; then
+    if ! final_suite_pass; then
+      failed_phases+=("Gate final — suite inteira (log: $LOG_DIR/final-suite.log)")
+    fi
+  fi
 
   local end_time total_duration
   end_time=$(date +%s)

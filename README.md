@@ -212,6 +212,10 @@ First rule that resolves wins: `--test-cmd` → `RALPH_TEST_CMD` → manifest de
 
 Laravel Sail projects: the suite runs **inside the container** (`vendor/bin/sail test`); stopped containers abort at preflight — every gate 2 would fail and burn fix cycles for nothing.
 
+### Test scope (gate 2 per phase + final gate)
+
+Default `RALPH_TEST_SCOPE=changed`: each phase runs only the tests tied to what it changed, and the **full suite runs once, at the end of the run**, after the last green phase (final gate; red → exit 1, log in `.phases/logs/final-suite.log`). Scoped command, first rule that resolves: `--phase-test-cmd` → `RALPH_PHASE_TEST_CMD` → Laravel Sail: `scripts/ralph-scoped-tests.sh` (test files changed since HEAD + tests that mention a changed class or fixture; `--dry-run` lists them) → nothing resolved = full suite every phase, no final gate. `--test-scope full` restores the full suite on every phase.
+
 ### Options and variables
 
 | Option | Effect |
@@ -220,13 +224,17 @@ Laravel Sail projects: the suite runs **inside the container** (`vendor/bin/sail
 | `--from N` | Starts at phase N (clears progress for phases ≥ N) |
 | `--keep-going` | Continues after a phase fails (creates a `wip(phase-N)` commit; default: stop) |
 | `--max-cycles N` | Fix cycles per phase (default: 3) |
-| `--test-cmd "<cmd>"` | Project test command (gate 2) |
+| `--test-cmd "<cmd>"` | Project test command (full suite) |
+| `--test-scope changed\|full` | Gate 2 per phase: tests tied to the phase (default) or the full suite |
+| `--phase-test-cmd "<cmd>"` | Scoped per-phase command (scope `changed`) |
 | `--no-verify` | Disables gate 3 |
 | `--dashboard` | Live panel in the terminal (see below) |
 
 | Variable | Effect |
 |---|---|
-| `RALPH_TEST_CMD` | Test command (gate 2) |
+| `RALPH_TEST_CMD` | Test command (full suite) |
+| `RALPH_TEST_SCOPE` | `changed` (default) \| `full` |
+| `RALPH_PHASE_TEST_CMD` | Scoped per-phase command |
 | `RALPH_VERIFY` | Gate 3: `always` (default) \| `auto` (saves tokens: only when gate 2's verdict isn't enough) \| `off` |
 | `RALPH_VERIFY_MODEL` | Verifier model (claude default: `sonnet`) |
 | `RALPH_MAX_CYCLES` | Fix cycles per phase (default: 3) |

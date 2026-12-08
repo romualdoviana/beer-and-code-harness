@@ -376,7 +376,7 @@ run_ralph() {
     # RALPH_NOTIFY_CMD idem, e pior: um adaptador real exportado no shell
     # mandaria notificacao de verdade a cada caso. So CASE_NOTIFY_CMD liga.
     env -u RALPH_TEST_CMD -u RALPH_MAX_CYCLES -u RALPH_MAX_LIMIT_WAITS \
-      -u RALPH_UI_SHOT_CMD -u RALPH_UI_VERIFY \
+      -u RALPH_UI_SHOT_CMD -u RALPH_UI_VERIFY -u RALPH_PHASE_TEST_CMD \
     PATH="$dir/bin:$PATH" \
     MOCK_STATE="$dir/state" \
     MOCK_SCENARIO="$scenario" \
@@ -389,6 +389,8 @@ run_ralph() {
     RALPH_VERIFY_MODEL="${CASE_VERIFY_MODEL:-}" \
     RALPH_NOTIFY_CMD="${CASE_NOTIFY_CMD:-}" \
     RALPH_NOTIFY_TIMEOUT="${CASE_NOTIFY_TIMEOUT:-}" \
+    RALPH_TEST_SCOPE="${CASE_TEST_SCOPE:-full}" \
+    RALPH_PHASE_TEST_CMD="${CASE_PHASE_TEST_CMD:-}" \
       ${wrap[@]+"${wrap[@]}"} bash "$RALPH" "$@" > "$dir/out.log" 2>&1
   ) || rc=$?
   echo "$rc"
@@ -408,6 +410,7 @@ run_ralph_env() {
     RALPH_LIMIT_WAIT_DEFAULT=1 \
     RALPH_LIMIT_BUFFER=1 \
     RALPH_NOTIFY_CMD='' \
+    RALPH_TEST_SCOPE=full \
       bash "$RALPH" "$@" > "$dir/out.log" 2>&1
   ) || rc=$?
   echo "$rc"
@@ -1818,6 +1821,80 @@ if case_enabled ui-missing-target; then
   assert_contains "$d/out.log" "Gate 3 vermelho" "gate 3 reprovou"
   assert_contains "$d/repo/.phases/prompts/phase-01.cycle-2.txt" "o alvo 'design/nao-existe.png' citado em 'Tela:' nao existe" "causa cita o alvo ausente"
   test -f "$d/state/shot_calls" && bad "alvo ausente: nao fotografa" || ok "alvo ausente: nao fotografa"
+fi
+
+# ---------------------------------------------------------------------------
+# 45. Escopo changed: gate 2 por fase roda o comando escopado; a suite
+#     inteira roda 1x, no fim (gate final)
+# ---------------------------------------------------------------------------
+make_phase_testcmd() {
+  cat > "$1" <<'PHASECMD'
+#!/usr/bin/env bash
+[ -t 0 ] || cat > /dev/null
+f="${MOCK_STATE:?}/phase_test_calls"; n=0
+[ -f "$f" ] && n=$(cat "$f")
+echo $((n + 1)) > "$f"
+echo "scoped green"
+PHASECMD
+  chmod +x "$1"
+}
+
+if case_enabled scope-changed; then
+  header "45. escopo changed -> testes da fase por fase, suite inteira 1x no fim"
+  d=$(new_case scope-changed)
+  make_phase_testcmd "$d/phase-test.sh"
+  rc=$(CASE_TEST_SCOPE=changed CASE_PHASE_TEST_CMD="$d/phase-test.sh" \
+    run_ralph "$d" ok --engine claude --test-cmd "$d/test.sh")
+  assert_eq 0 "$rc" "exit 0"
+  assert_eq 3 "$(commits "$d")" "2 fases commitadas"
+  assert_eq 2 "$(cat "$d/state/phase_test_calls")" "comando escopado 1x por fase"
+  assert_eq 1 "$(cat "$d/state/test_calls")" "suite inteira 1x, so no fim"
+  assert_contains "$d/out.log" "Gate final — suite inteira verde" "gate final reportado"
+  assert_contains "$d/repo/.phases/prompts/phase-01.cycle-1.txt" "$d/phase-test.sh" "prompt manda validar com o comando escopado"
+fi
+
+# ---------------------------------------------------------------------------
+# 46. Escopo changed + suite inteira vermelha no fim -> exit 1, fases mantidas
+# ---------------------------------------------------------------------------
+if case_enabled scope-final-red; then
+  header "46. gate final vermelho -> exit 1"
+  d=$(new_case scope-final-red)
+  make_phase_testcmd "$d/phase-test.sh"
+  printf '#!/usr/bin/env bash\necho "1 failing test: FarAwayTest"\nexit 1\n' > "$d/full-red.sh"
+  chmod +x "$d/full-red.sh"
+  rc=$(CASE_TEST_SCOPE=changed CASE_PHASE_TEST_CMD="$d/phase-test.sh" \
+    run_ralph "$d" ok --engine claude --test-cmd "$d/full-red.sh")
+  assert_eq 1 "$rc" "exit 1"
+  assert_eq 3 "$(commits "$d")" "as 2 fases seguem commitadas"
+  assert_contains "$d/out.log" "Gate final vermelho" "gate final reprovou"
+  assert_contains "$d/repo/.phases/logs/final-suite.log" "FarAwayTest" "log da suite inteira guardado"
+fi
+
+# ---------------------------------------------------------------------------
+# 47. Escopo changed em projeto Sail sem comando escopado -> usa o
+#     ralph-scoped-tests.sh do proprio ralph; sail test so no gate final
+# ---------------------------------------------------------------------------
+if case_enabled scope-sail-auto; then
+  header "47. escopo changed + Sail -> ralph-scoped-tests.sh por fase"
+  d=$(new_case scope-sail-auto)
+  make_sail_fixture "$d/repo" up
+  git -C "$d/repo" add -A && git -C "$d/repo" commit -q -m "chore: sail"
+  rc=$(CASE_TEST_SCOPE=changed run_ralph "$d" ok --engine claude)
+  assert_eq 0 "$rc" "exit 0"
+  assert_contains "$d/out.log" "ralph-scoped-tests.sh" "detectou o comando escopado"
+  assert_eq 1 "$(cat "$d/state/test_calls")" "sail test so no gate final"
+fi
+
+# ---------------------------------------------------------------------------
+# 48. Escopo changed sem comando escopado (stack sem Sail) -> suite por fase
+# ---------------------------------------------------------------------------
+if case_enabled scope-no-scoped-cmd; then
+  header "48. escopo changed sem comando escopado -> suite inteira por fase"
+  d=$(new_case scope-no-scoped-cmd)
+  rc=$(CASE_TEST_SCOPE=changed run_ralph "$d" ok --engine claude --test-cmd "$d/test.sh")
+  assert_eq 0 "$rc" "exit 0"
+  assert_eq 2 "$(cat "$d/state/test_calls")" "suite 1x por fase"
+  assert_not_contains "$d/out.log" "Gate final" "sem gate final"
 fi
 
 # ---------------------------------------------------------------------------
