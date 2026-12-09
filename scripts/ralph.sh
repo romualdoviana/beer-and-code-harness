@@ -1575,14 +1575,16 @@ run_engine() {
         codex exec --sandbox danger-full-access - < "$prompt_file" 2>&1 | tee "$log_file" || rc=$?
       fi
     else
-      # < /dev/null: claude -p le stdin quando nao e TTY. Sem o redirect ele
-      # consome o stream de quem chamou (ex: o manifest do loop de fases).
+      # O prompt vai por stdin, nunca como argumento: um argumento passa de
+      # 128 KiB (MAX_ARG_STRLEN) quando o motivo da falha carrega o log, e o
+      # exec morre com "Argument list too long". O redirect tambem impede o
+      # claude -p de consumir o stream de quem chamou (manifest do loop).
       if [[ "$mode" == "verify" ]]; then
         env -u CLAUDECODE claude --dangerously-skip-permissions \
           "${model_args[@]}" \
-          -p "$(cat "$prompt_file")" \
+          -p \
           --allowedTools "Read,Glob,Grep" \
-          --output-format text < /dev/null 2>&1 | tee "$log_file" || rc=$?
+          --output-format text < "$prompt_file" 2>&1 | tee "$log_file" || rc=$?
       else
         # stream-json: eventos linha a linha ENQUANTO a sessao roda — e o que
         # da progresso por task ao painel. O JSON de resultado continua sendo a
@@ -1591,8 +1593,8 @@ run_engine() {
         local quiet=0
         $DASHBOARD && quiet=1
         if env -u CLAUDECODE claude --dangerously-skip-permissions \
-             -p "$(cat "$prompt_file")" \
-             --output-format stream-json --verbose < /dev/null 2>&1 \
+             -p \
+             --output-format stream-json --verbose < "$prompt_file" 2>&1 \
              | tee "$log_file" \
              | stream_watch "$LIVE_STATE" "${RALPH_PHASE_NUM:-0}" "$quiet" "$CURRENT_PHASE_FILE"; then
           rc=0
@@ -1616,6 +1618,13 @@ run_engine() {
 # Gates
 # ---------------------------------------------------------------------------
 
+# Cauda do log do engine para o motivo da falha. No stream-json uma linha e um
+# evento inteiro (tool_result com arquivo lido, 100+ KiB): sem corte, o motivo
+# vira um despejo de JSON que afoga a fase no prompt de correcao.
+engine_log_tail() {
+  tail -n 40 "$1" 2>/dev/null | cut -c1-400
+}
+
 # Gate 0 — o engine terminou de verdade?
 # Preenche GATE_CAUSE quando vermelho.
 GATE_CAUSE=""
@@ -1635,17 +1644,17 @@ gate0_engine_finished() {
     [ -z "$result_line" ] && result_line=$(grep -F '"type": "result"' "$log_file" | tail -n 1)
 
     if [ -z "$result_line" ]; then
-      GATE_CAUSE="O engine terminou sem emitir um resultado. Ultimas linhas do output:"$'\n'"$(tail -n 40 "$log_file")"
+      GATE_CAUSE="O engine terminou sem emitir um resultado. Ultimas linhas do output:"$'\n'"$(engine_log_tail "$log_file")"
       return 1
     fi
     if grep -qE '"is_error"[[:space:]]*:[[:space:]]*true' <<< "$result_line"; then
-      GATE_CAUSE="O engine reportou is_error=true no resultado. Ultimas linhas do output:"$'\n'"$(tail -n 40 "$log_file")"
+      GATE_CAUSE="O engine reportou is_error=true no resultado. Ultimas linhas do output:"$'\n'"$(engine_log_tail "$log_file")"
       return 1
     fi
   fi
 
   if [ "$rc" -ne 0 ]; then
-    GATE_CAUSE="O engine saiu com codigo $rc. Ultimas linhas do output:"$'\n'"$(tail -n 40 "$log_file")"
+    GATE_CAUSE="O engine saiu com codigo $rc. Ultimas linhas do output:"$'\n'"$(engine_log_tail "$log_file")"
     return 1
   fi
 

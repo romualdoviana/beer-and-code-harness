@@ -72,17 +72,20 @@ outfmt=""
 
 if [ "$name" = "claude" ]; then
   # claude -p real le stdin quando nao e TTY: se o ralph nao redirecionar
-  # < /dev/null, o mock engole o stream de quem chamou (ex: manifest do loop).
-  [ -t 0 ] || cat > /dev/null
+  # o stdin, o mock engole o stream de quem chamou (ex: manifest do loop).
+  stdin_prompt=""
+  [ -t 0 ] || stdin_prompt=$(cat)
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -p) prompt="$2"; shift 2 ;;
+      # -p sem valor: o prompt vem por stdin (como o ralph chama hoje)
+      -p) if [[ $# -ge 2 && "$2" != -* ]]; then prompt="$2"; shift 2; else shift; fi ;;
       --allowedTools) verify=1; shift 2 ;;
       --model) model="$2"; shift 2 ;;
       --output-format) outfmt="$2"; shift 2 ;;
       *) shift ;;
     esac
   done
+  [ -n "$prompt" ] || prompt="$stdin_prompt"
 else
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -196,6 +199,16 @@ write=1
 if [ "$write" -eq 1 ]; then
   mkdir -p src
   echo "impl $n" > "src/impl-$n.txt"
+fi
+
+# huge-line-no-result: a 1a sessao morre sem evento result depois de um
+# tool_result de 200 KiB numa linha so (arquivo lido inteiro no stream-json).
+# O motivo do gate 0 leva a cauda desse log para o prompt do ciclo seguinte.
+if [ "$scenario" = "huge-line-no-result" ] && [ "$n" -eq 1 ]; then
+  printf '{"type":"user","message":{"content":[{"type":"tool_result","content":"'
+  head -c 204800 /dev/zero | tr '\0' 'x'
+  printf '"}]}}\n'
+  exit 0
 fi
 
 if [ "$scenario" = "false-429" ]; then
@@ -436,6 +449,24 @@ if case_enabled ok-first; then
   assert_eq "feat(phase-2): Feature" "$(git -C "$d/repo" log -1 --pretty=%s)" "mensagem de commit da ultima fase"
   assert_eq 2 "$(cat "$d/state/impl_calls")" "1 sessao de implementacao por fase (2 fases)"
   assert_eq 2 "$(cat "$d/state/verify_calls")" "gate 3 (default always) rodou em toda fase"
+fi
+
+# ---------------------------------------------------------------------------
+# 1b. Gate 0 vermelho com linha gigante no log -> ciclo 2 roda de verdade
+# ---------------------------------------------------------------------------
+# Regressao: o prompt ia como argumento (-p "$(cat ...)") e o motivo do gate 0
+# carregava a cauda crua do stream-json; com um tool_result > 128 KiB o exec
+# do ciclo 2 morria com "Argument list too long" sem a sessao rodar.
+if case_enabled huge-line-no-result; then
+  header "1b. gate 0 com linha gigante no log -> ciclo de correcao executa"
+  d=$(new_case huge-line-no-result)
+  rc=$(run_ralph "$d" huge-line-no-result --engine claude --test-cmd "$d/test.sh" --max-cycles 2)
+  assert_eq 0 "$rc" "exit 0"
+  assert_not_contains "$d/repo/.phases/logs/phase-01.cycle-2.log" "Argument list too long" "ciclo 2 nao morre no exec"
+  assert_eq 3 "$(cat "$d/state/impl_calls")" "ciclo 2 da fase 1 abriu sessao (2 + 1 da fase 2)"
+  longest=$(awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }' "$d/repo/.phases/prompts/phase-01.cycle-2.txt")
+  [ "$longest" -le 400 ] && ok "motivo do gate 0 corta linhas do log (maior: $longest)" \
+    || bad "motivo do gate 0 corta linhas do log (maior: $longest)"
 fi
 
 # ---------------------------------------------------------------------------
